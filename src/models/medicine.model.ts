@@ -3,12 +3,16 @@ import mongoose, { Schema, Document } from "mongoose";
 export interface IMedicine extends Document {
   name: string;
   category?: string;
+  inventorySection?: string;
   quantity: number;
   unit: string;
   expiryDate: Date;
   lowStockThreshold: number;
   supplier?: string;
   dateReceived?: Date;
+  isActive: boolean;
+  discontinuedAt?: Date;
+  discontinuedBy?: mongoose.Types.ObjectId;
   lastUpdatedBy: mongoose.Types.ObjectId;
 }
 
@@ -23,6 +27,12 @@ const MedicineSchema = new Schema<IMedicine>(
     // Free text keeps categories configurable.
     category: {
       type: String,
+    },
+
+    // Display heading used to group items in the inventory register.
+    inventorySection: {
+      type: String,
+      trim: true,
     },
 
     quantity: {
@@ -52,6 +62,19 @@ const MedicineSchema = new Schema<IMedicine>(
     dateReceived: {
       type: Date,
       default: Date.now,
+    },
+
+    isActive: {
+      type: Boolean,
+      default: true,
+      index: true,
+    },
+
+    discontinuedAt: Date,
+
+    discontinuedBy: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
     },
 
     lastUpdatedBy: {

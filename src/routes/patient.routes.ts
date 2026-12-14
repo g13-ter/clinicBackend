@@ -8,6 +8,8 @@ import {
   updatePatient,
   archivePatient,
   advanceStudentSchoolYear,
+  reviewStudentCompletion,
+  updateClinicalProfile,
 } from "../controllers/patient.controller";
 
 import { protect } from "../middleware/auth.middleware";
@@ -16,7 +18,9 @@ import { validateBody } from "../middleware/validate.middleware";
 import {
   advanceSchoolYearSchema,
   createPatientSchema,
+  reviewStudentCompletionSchema,
   updatePatientSchema,
+  updateClinicalProfileSchema,
 } from "../validators/schemas";
 
 const router = express.Router();
@@ -43,9 +47,17 @@ router.get(
 router.post(
   "/school-year/advance",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "superadmin"),
   validateBody(advanceSchoolYearSchema),
   advanceStudentSchoolYear,
+);
+
+router.put(
+  "/:id/completion-review",
+  protect,
+  allowRoles("admin"),
+  validateBody(reviewStudentCompletionSchema),
+  reviewStudentCompletion,
 );
 
 
@@ -68,6 +80,14 @@ router.get(
 
 
 // Student staff and nurse - update demographic/contact information only
+router.put(
+  "/:id/clinical-profile",
+  protect,
+  allowRoles("nurse", "doctor"),
+  validateBody(updateClinicalProfileSchema),
+  updateClinicalProfile,
+);
+
 router.put(
   "/:id",
   protect,

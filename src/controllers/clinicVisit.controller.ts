@@ -5,11 +5,94 @@ import { logAudit } from "../utils/auditLog";
 import { getAuthenticatedUser, getAuthenticatedObjectId } from "../utils/authUser";
 import { AppError } from "../middleware/error.middleware";
 import { buildReferralDocx } from "../utils/referralDocx";
+import { PatientService } from "../services/patient.service";
+import { createInAppNotification, notifyActiveDoctors, notifyActiveNurses } from "../services/inAppNotification.service";
+import logger, { errorMetadata } from "../utils/logger";
+import type { IClinicVisit } from "../models/clinicVisit.model";
 
 const clinicVisitService = new ClinicVisitService();
+const patientService = new PatientService();
+
+const notifyDoctorsForVisit = async (
+  visit: IClinicVisit,
+  kind: "visit_ready" | "emergency",
+): Promise<void> => {
+  const patient = await patientService.getPatientById(String(visit.patientId));
+  const patientName = `${patient.firstName} ${patient.lastName}`;
+  const input = {
+    kind,
+    title: kind === "emergency" ? "Emergency case" : "Student ready for consultation",
+    message: kind === "emergency"
+      ? `${patientName}: ${visit.emergencyDetails || visit.complaint}`
+      : `${patientName} is ready for the doctor.`,
+    link: `/dashboard?tab=consultation&visitId=${visit._id}&patientId=${visit.patientId}`,
+    resourceType: "ClinicVisit" as const,
+    resourceId: String(visit._id),
+    dedupeKey: `doctor:${kind}:${visit._id}:${visit.triageAssessedAt?.toISOString() ?? visit.visitDate.toISOString()}`,
+  };
+
+  if (visit.assignedDoctorId) {
+    await createInAppNotification({
+      ...input,
+      userId: String(visit.assignedDoctorId),
+      dedupeKey: `${input.dedupeKey}:${visit.assignedDoctorId}`,
+    });
+  } else {
+    await notifyActiveDoctors(input);
+  }
+};
+
+const safelyNotifyDoctorsForVisit = async (
+  visit: IClinicVisit,
+  kind: "visit_ready" | "emergency",
+): Promise<void> => {
+  try {
+    await notifyDoctorsForVisit(visit, kind);
+  } catch (error) {
+    logger.error("in_app_notification_creation_failed", {
+      visitId: String(visit._id),
+      kind,
+      ...errorMetadata(error),
+    });
+  }
+};
+
+const safelyNotifyClinicalTeamOfAttention = async (visit: IClinicVisit): Promise<void> => {
+  try {
+    const patient = await patientService.getPatientById(String(visit.patientId));
+    const input = {
+      kind: "attention_requested" as const,
+      title: "Nurse attention requested",
+      message: `${patient.firstName} ${patient.lastName}: ${visit.attentionRequestDetails || visit.complaint}`,
+      resourceType: "ClinicVisit" as const,
+      resourceId: String(visit._id),
+      dedupeKey: `attention-requested:${visit._id}:${visit.attentionRequestedAt?.toISOString() ?? visit.visitDate.toISOString()}`,
+    };
+    const attentionFocus = visit.attentionRequestedAt?.getTime() ?? visit.visitDate.getTime();
+    const doctorInput = {
+      ...input,
+      link: `/dashboard?tab=visits&attention=${visit._id}&focus=${attentionFocus}`,
+    };
+    await Promise.all([
+      notifyActiveNurses({ ...input, link: `/dashboard?view=visits&attention=${visit._id}&focus=${attentionFocus}` }),
+      visit.assignedDoctorId
+        ? createInAppNotification({
+            ...doctorInput,
+            userId: String(visit.assignedDoctorId),
+            dedupeKey: `${doctorInput.dedupeKey}:${visit.assignedDoctorId}`,
+          })
+        : notifyActiveDoctors(doctorInput),
+    ]);
+  } catch (error) {
+    logger.error("in_app_attention_notification_creation_failed", {
+      visitId: String(visit._id),
+      ...errorMetadata(error),
+    });
+  }
+};
 
 const visitFieldsByRole = {
-  staff: ["complaint", "isEmergency", "emergencyDetails"],
+  staff: ["complaint", "attentionRequested", "attentionRequestDetails"],
   nurse: [
     "complaint",
     "treatment",
@@ -24,24 +107,21 @@ const visitFieldsByRole = {
     "nursingInterventions",
     "nursingRecommendations",
     "clinicProtocolReference",
-    "isEmergency",
-    "emergencyDetails",
   ],
   doctor: [
     "complaint",
     "treatment",
     "notes",
     "consultationFindings",
-    "isEmergency",
-    "emergencyDetails",
   ],
 } as const;
 
 const restrictVisitFields = (
   role: "staff" | "nurse" | "doctor",
   data: Record<string, unknown>,
+  extraAllowedFields: string[] = [],
 ): Record<string, unknown> => {
-  const allowed = new Set<string>(visitFieldsByRole[role]);
+  const allowed = new Set<string>([...visitFieldsByRole[role], ...extraAllowedFields]);
   const prohibited = Object.keys(data).filter(
     (field) => data[field] !== undefined && !allowed.has(field),
   );
@@ -70,6 +150,28 @@ const restrictVisitFields = (
   );
 };
 
+const toStaffVisit = (visit: {
+  _id: unknown;
+  patientId: unknown;
+  appointmentId?: unknown;
+  assignedDoctorId?: unknown;
+  visitDate: Date;
+  status: string;
+  isActive: boolean;
+  attentionRequested?: boolean;
+  attentionReviewedAt?: Date;
+}) => ({
+  _id: visit._id,
+  patientId: visit.patientId,
+  appointmentId: visit.appointmentId,
+  assignedDoctorId: visit.assignedDoctorId,
+  visitDate: visit.visitDate,
+  status: visit.status,
+  isActive: visit.isActive,
+  attentionRequested: Boolean(visit.attentionRequested),
+  attentionReviewedAt: visit.attentionReviewedAt,
+});
+
 // GET TODAY COUNT
 export const getTodayVisitCount = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
@@ -83,7 +185,11 @@ export const getTodayVisitCount = async (req: Request, res: Response, next: Next
 // GET QUEUE — clinic-wide list of currently open visits, not audit-logged
 export const getQueue = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const queue = await clinicVisitService.getQueue();
+    const requestedType = req.query.patientType as string | undefined;
+    if (requestedType && !["student", "teacher", "staff"].includes(requestedType)) {
+      throw new AppError("patientType must be student, teacher, or staff", 400);
+    }
+    const queue = await clinicVisitService.getQueue(requestedType as "student" | "teacher" | "staff" | undefined);
     const actor = getAuthenticatedUser(req);
     const isStaff = actor.role === "staff";
     const roleVisibleQueue = actor.role === "doctor"
@@ -92,7 +198,8 @@ export const getQueue = async (req: Request, res: Response, next: NextFunction):
             visit.status === "ready_for_doctor" ||
             visit.status === "in_consultation" ||
             visit.status === "paused";
-          if (!visibleStatus && !visit.isEmergency) return false;
+          const attentionNeedsReview = visit.attentionRequested && !visit.attentionReviewedAt;
+          if (!visibleStatus && !visit.isEmergency && !attentionNeedsReview) return false;
 
           if (!visit.assignedDoctorId) return true;
           const assignedDoctor = visit.assignedDoctorId as unknown as {
@@ -110,9 +217,11 @@ export const getQueue = async (req: Request, res: Response, next: NextFunction):
           visitDate: visit.visitDate,
           status: visit.status,
           isActive: visit.isActive,
+          attentionRequested: Boolean(visit.attentionRequested),
+          attentionReviewedAt: visit.attentionReviewedAt,
         }))
       : roleVisibleQueue;
-    res.status(200).json({ success: true, message: "Student queue retrieved successfully", data });
+    res.status(200).json({ success: true, message: "Patient queue retrieved successfully", data });
   } catch (error) {
     next(error);
   }
@@ -124,6 +233,7 @@ export const markReadyForDoctor = async (req: Request, res: Response, next: Next
     const id = req.params.id as string;
     const userId = getAuthenticatedUser(req).id;
     const { before, after } = await clinicVisitService.markReadyForDoctor(id, userId);
+    await safelyNotifyDoctorsForVisit(after, "visit_ready");
 
     logAudit({
       action: "update",
@@ -142,25 +252,75 @@ export const markReadyForDoctor = async (req: Request, res: Response, next: Next
   }
 };
 
+export const requestVisitAttention = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const id = req.params.id as string;
+    const actor = getAuthenticatedUser(req);
+    const { before, after } = await clinicVisitService.requestAttention(id, req.body.details, actor.id);
+
+    logAudit({
+      action: "update",
+      resource: "ClinicVisit",
+      resourceId: id,
+      performedBy: actor.id,
+      before: before.toObject(),
+      after: after.toObject(),
+      method: req.method,
+      path: req.originalUrl,
+    });
+    await safelyNotifyClinicalTeamOfAttention(after);
+
+    res.status(200).json({ success: true, message: "Nurse attention requested", data: after });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const updateVisitTriagePriority = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const id = req.params.id as string;
+    const actor = getAuthenticatedUser(req);
+    const { before, after } = await clinicVisitService.setTriagePriority(
+      id,
+      req.body.priority,
+      req.body.notes,
+      actor.id,
+      actor.role as "nurse" | "doctor",
+    );
+
+    logAudit({
+      action: "update",
+      resource: "ClinicVisit",
+      resourceId: id,
+      performedBy: actor.id,
+      before: before.toObject(),
+      after: after.toObject(),
+      method: req.method,
+      path: req.originalUrl,
+    });
+    if (after.triagePriority === "emergency" && before.triagePriority !== "emergency") {
+      await safelyNotifyDoctorsForVisit(after, "emergency");
+    }
+
+    res.status(200).json({
+      success: true,
+      message: `Triage priority set to ${after.triagePriority?.replace("_", " ")}`,
+      data: after,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const updateVisitStatus = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const id = req.params.id as string;
     const actor = getAuthenticatedUser(req);
     const userId = actor.id;
-    if (actor.role === "doctor" && req.body.status === "in_consultation") {
-      const visit = await clinicVisitService.getVisitById(id);
-      if (!visit.readyForDoctor && !visit.isEmergency) {
-        throw new AppError(
-          "A nurse must record triage and mark the student ready before the doctor starts consultation",
-          409,
-        );
-      }
-      const assignedDoctor = visit.assignedDoctorId as unknown as { _id?: unknown } | undefined;
-      if (assignedDoctor?._id && String(assignedDoctor._id) !== userId) {
-        throw new AppError("This visit is assigned to another doctor", 403);
-      }
+    if (actor.role !== "nurse" && actor.role !== "doctor") {
+      throw new AppError("Only nurses and doctors can update visit status", 403);
     }
-    const { before, after } = await clinicVisitService.updateStatus(id, req.body, userId);
+    const { before, after } = await clinicVisitService.updateStatus(id, req.body, userId, actor.role);
     logAudit({ action: "update", resource: "ClinicVisit", resourceId: id, performedBy: userId, before: before.toObject(), after: after.toObject(), method: req.method, path: req.originalUrl });
     res.status(200).json({ success: true, message: "Visit status updated successfully", data: after });
   } catch (error) {
@@ -174,10 +334,35 @@ export const createVisit = async (req: Request, res: Response, next: NextFunctio
     const actor = getAuthenticatedUser(req);
     const userId = actor.id;
     const { patientId, ...visitData } = req.body;
-    if (actor.role === "admin") {
+    if (actor.role === "admin" || actor.role === "superadmin") {
       throw new AppError("Administrators cannot create clinical visits", 403);
     }
-    const permittedVisitData = restrictVisitFields(actor.role, visitData);
+    const permittedVisitData = restrictVisitFields(
+      actor.role,
+      visitData,
+      actor.role === "nurse"
+        ? ["triagePriority", "triageNotes", "isEmergency", "emergencyDetails"]
+        : [],
+    );
+    if (actor.role === "nurse" && permittedVisitData.triagePriority) {
+      permittedVisitData.triageAssessedBy = getAuthenticatedObjectId(req);
+      permittedVisitData.triageAssessedAt = new Date();
+      permittedVisitData.isEmergency = permittedVisitData.triagePriority === "emergency";
+      if (permittedVisitData.triagePriority === "emergency") {
+        permittedVisitData.emergencyDetails = permittedVisitData.triageNotes;
+      }
+    }
+    if (actor.role === "nurse" && permittedVisitData.isEmergency && !permittedVisitData.triagePriority) {
+      permittedVisitData.triagePriority = "emergency";
+      permittedVisitData.triageAssessedBy = getAuthenticatedObjectId(req);
+      permittedVisitData.triageAssessedAt = new Date();
+      permittedVisitData.triageNotes = permittedVisitData.emergencyDetails;
+    }
+    if (permittedVisitData.attentionRequested) {
+      permittedVisitData.attentionRequestedBy = getAuthenticatedObjectId(req);
+      permittedVisitData.attentionRequestedAt = new Date();
+    }
+    await patientService.getPatientById(patientId);
     if (permittedVisitData.heightCm && permittedVisitData.weightKg) {
       permittedVisitData.bmi = Number((
         Number(permittedVisitData.weightKg) /
@@ -191,6 +376,13 @@ export const createVisit = async (req: Request, res: Response, next: NextFunctio
       recordedBy: getAuthenticatedObjectId(req),
     });
 
+    if (visit.isEmergency) {
+      await safelyNotifyDoctorsForVisit(visit, "emergency");
+    }
+    if (visit.attentionRequested) {
+      await safelyNotifyClinicalTeamOfAttention(visit);
+    }
+
     logAudit({
       action: "create",
       resource: "ClinicVisit",
@@ -201,7 +393,11 @@ export const createVisit = async (req: Request, res: Response, next: NextFunctio
       path: req.originalUrl,
     });
 
-    res.status(201).json({ success: true, message: "Clinic visit created successfully", data: visit });
+    res.status(201).json({
+      success: true,
+      message: "Clinic visit created successfully",
+      data: actor.role === "staff" ? toStaffVisit(visit) : visit,
+    });
   } catch (error) {
     next(error);
   }
@@ -214,7 +410,13 @@ export const getVisitsByPatient = async (req: Request, res: Response, next: Next
     const search = req.query.search as string | undefined;
     const pagination = getPaginationParams(req.query);
 
-    const { visits, total } = await clinicVisitService.getVisitsByPatient(patientId, pagination, search);
+    const actor = getAuthenticatedUser(req);
+    const { visits, total } = await clinicVisitService.getVisitsByPatient(
+      patientId,
+      pagination,
+      search,
+      actor.role === "doctor" ? actor.id : undefined,
+    );
 
     res.status(200).json({
       success: true,
@@ -227,11 +429,30 @@ export const getVisitsByPatient = async (req: Request, res: Response, next: Next
   }
 };
 
+// GET LATEST VITALS — used to prefill editable triage fields, not audit-logged
+export const getLatestRecordedVitals = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const patientId = req.params.patientId as string;
+    const latestVitals = await clinicVisitService.getLatestRecordedVitals(patientId);
+    res.status(200).json({
+      success: true,
+      message: latestVitals ? "Latest recorded height and weight retrieved" : "No previous height or weight recorded",
+      data: latestVitals,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 // GET BY ID — read-only, not audit-logged
 export const getVisitById = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const id = req.params.id as string;
-    const visit = await clinicVisitService.getVisitById(id);
+    const actor = getAuthenticatedUser(req);
+    const visit = await clinicVisitService.getVisitById(
+      id,
+      actor.role === "doctor" ? actor.id : undefined,
+    );
 
     res.status(200).json({ success: true, message: "Clinic visit retrieved successfully", data: visit });
   } catch (error) {
@@ -247,6 +468,9 @@ export const updateVisit = async (req: Request, res: Response, next: NextFunctio
     const userId = actor.id;
     if (actor.role !== "nurse" && actor.role !== "doctor") {
       throw new AppError("Only nurses and doctors can update clinical visits", 403);
+    }
+    if (actor.role === "doctor") {
+      await clinicVisitService.getVisitById(id, actor.id);
     }
     const visitData = restrictVisitFields(actor.role, { ...req.body });
     if (visitData.heightCm && visitData.weightKg) {
@@ -295,7 +519,11 @@ export const archiveVisit = async (req: Request, res: Response, next: NextFuncti
       path: req.originalUrl,
     });
 
-    res.status(200).json({ success: true, message: "Clinic visit archived successfully", data: after });
+    res.status(200).json({
+      success: true,
+      message: "Clinic visit archived successfully",
+      data: { _id: after._id, status: after.status, isActive: after.isActive },
+    });
   } catch (error) {
     next(error);
   }
@@ -303,7 +531,11 @@ export const archiveVisit = async (req: Request, res: Response, next: NextFuncti
 
 export const downloadReferralForm = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const visit = await clinicVisitService.getVisitById(req.params.id as string);
+    const actor = getAuthenticatedUser(req);
+    const visit = await clinicVisitService.getVisitById(
+      req.params.id as string,
+      actor.role === "doctor" ? actor.id : undefined,
+    );
     if (visit.status !== "referred" || !visit.referralFacility || !visit.referralReason) {
       throw new AppError("A referral form is available only after the visit is referred", 409);
     }

@@ -40,6 +40,9 @@ export class MongoRateLimitStore implements Store {
       [
         {
           $set: {
+            resetTime: {
+              $cond: [activeWindow, "$resetTime", nextReset],
+            },
             totalHits: {
               $cond: [
                 activeWindow,
@@ -47,12 +50,10 @@ export class MongoRateLimitStore implements Store {
                 1,
               ],
             },
-            resetTime: { $cond: [activeWindow, "$resetTime", nextReset] },
-            expiresAt: { $cond: [activeWindow, "$resetTime", nextReset] },
           },
         },
       ],
-      { upsert: true, returnDocument: "after" },
+      { upsert: true, returnDocument: "after", updatePipeline: true },
     ).lean();
 
     if (!bucket) throw new Error("Rate-limit bucket could not be updated");

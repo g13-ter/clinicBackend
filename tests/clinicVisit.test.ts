@@ -45,7 +45,7 @@ beforeAll(async () => {
     course: "BSN",
     yearLevel: 1,
     contactNumber: "09171234567",
-    address: "Test Address"
+    address: "Test Address",
   });
 
   testPatientId = (patient._id as any).toString();
@@ -84,12 +84,15 @@ describe("Clinic Visits - Create (clinical roles)", () => {
         notes: "Advised to rest",
         bloodPressure: "120/80",
         temperature: 37.8,
-        pulseRate: 88
+        pulseRate: 88,
+        heightCm: 170,
+        weightKg: 65,
       });
 
     expect(res.status).toBe(201);
     expect(res.body.data.bloodPressure).toBe("120/80");
     expect(res.body.data.temperature).toBe(37.8);
+    expect(res.body.data.bmi).toBe(22.5);
 
     createdVisitId = res.body.data._id;
 
@@ -152,7 +155,26 @@ describe("Clinic Visits - Create (clinical roles)", () => {
 
 describe("Clinic Visits - View permissions", () => {
 
-  it("DOCTOR can view visits for a patient", async () => {
+  it("returns the latest recorded height and weight for editable triage prefilling", async () => {
+    const res = await request(app)
+      .get(`/api/visits/patient/${testPatientId}/latest-vitals`)
+      .set("Authorization", `Bearer ${nurseToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toMatchObject({ heightCm: 170, weightKg: 65 });
+    expect(res.body.data.heightRecordedAt).toEqual(expect.any(String));
+    expect(res.body.data.weightRecordedAt).toEqual(expect.any(String));
+  });
+
+  it("keeps latest recorded height and weight unavailable to administrators", async () => {
+    const res = await request(app)
+      .get(`/api/visits/patient/${testPatientId}/latest-vitals`)
+      .set("Authorization", `Bearer ${adminToken}`);
+
+    expect(res.status).toBe(403);
+  });
+
+  it("does not expose an unassigned visit through doctor patient history", async () => {
 
     const res = await request(app)
       .get(`/api/visits/patient/${testPatientId}`)
@@ -160,8 +182,22 @@ describe("Clinic Visits - View permissions", () => {
 
     expect(res.status).toBe(200);
     expect(Array.isArray(res.body.data)).toBe(true);
-    expect(res.body.data.length).toBeGreaterThan(0);
+    expect(res.body.data).toHaveLength(0);
 
+  });
+
+  it("searches a student's visit records by clinical details", async () => {
+    const matching = await request(app)
+      .get(`/api/visits/patient/${testPatientId}?search=headache`)
+      .set("Authorization", `Bearer ${nurseToken}`);
+    const missing = await request(app)
+      .get(`/api/visits/patient/${testPatientId}?search=not-in-any-test-visit`)
+      .set("Authorization", `Bearer ${nurseToken}`);
+
+    expect(matching.status).toBe(200);
+    expect(matching.body.data.some((visit: { _id: string }) => visit._id === createdVisitId)).toBe(true);
+    expect(missing.status).toBe(200);
+    expect(missing.body.data).toHaveLength(0);
   });
 
   it("shows a visit in the doctor queue only after the nurse marks it ready", async () => {
@@ -253,14 +289,109 @@ describe("Clinic Visits - Archive (admin only)", () => {
 });
 
 describe("Clinic Visits - Field-level clinical permissions", () => {
-  it("blocks a DOCTOR from changing nurse-recorded vital signs", async () => {
+  it("allows a DOCTOR to start an emergency consultation without waiting for triage", async () => {
+    const visit = await ClinicVisit.create({
+      patientId: testPatientId,
+      complaint: "TEST emergency consultation",
+      recordedBy: nurseId,
+      status: "triage",
+      isEmergency: true,
+      emergencyDetails: "Immediate breathing difficulty",
+    });
+
     const res = await request(app)
-      .put(`/api/visits/${createdVisitId}`)
+      .put(`/api/visits/${visit._id}/status`)
+      .set("Authorization", `Bearer ${doctorToken}`)
+      .send({ status: "in_consultation" });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.status).toBe("in_consultation");
+    expect(String(res.body.data.assignedDoctorId)).toBe(doctorId);
+    await ClinicVisit.findByIdAndDelete(visit._id);
+  });
+
+  it("still blocks a normal visit from starting before nurse triage is ready", async () => {
+    const visit = await ClinicVisit.create({
+      patientId: testPatientId,
+      complaint: "TEST normal consultation",
+      recordedBy: nurseId,
+      status: "triage",
+      isEmergency: false,
+    });
+
+    const res = await request(app)
+      .put(`/api/visits/${visit._id}/status`)
+      .set("Authorization", `Bearer ${doctorToken}`)
+      .send({ status: "in_consultation" });
+
+    expect(res.status).toBe(409);
+    expect(res.body.message).toMatch(/finish triage/i);
+    await ClinicVisit.findByIdAndDelete(visit._id);
+  });
+
+  it("allows a NURSE to record and complete a nursing assessment", async () => {
+    const visit = await ClinicVisit.create({
+      patientId: testPatientId,
+      complaint: "TEST nursing assessment",
+      recordedBy: nurseId,
+    });
+
+    const assessment = await request(app)
+      .put(`/api/visits/${visit._id}`)
+      .set("Authorization", `Bearer ${nurseToken}`)
+      .send({
+        nursingAssessment: "Mild headache after physical activity",
+        nursingInterventions: "Rested and hydrated in the clinic",
+      });
+    expect(assessment.status).toBe(200);
+    expect(assessment.body.data.nursingAssessment).toMatch(/mild headache/i);
+
+    const completed = await request(app)
+      .put(`/api/visits/${visit._id}/status`)
+      .set("Authorization", `Bearer ${nurseToken}`)
+      .send({ status: "completed", closureOutcome: "returned_to_class" });
+    expect(completed.status).toBe(200);
+    expect(completed.body.data.status).toBe("completed");
+    expect(completed.body.data.closureOutcome).toBe("returned_to_class");
+
+    await ClinicVisit.findByIdAndDelete(visit._id);
+  });
+
+  it("does not let a NURSE complete an active physician consultation as an assessment", async () => {
+    const visit = await ClinicVisit.create({
+      patientId: testPatientId,
+      complaint: "TEST physician-claimed visit",
+      recordedBy: nurseId,
+      assignedDoctorId: doctorId,
+      status: "in_consultation",
+      readyForDoctor: true,
+    });
+
+    const res = await request(app)
+      .put(`/api/visits/${visit._id}/status`)
+      .set("Authorization", `Bearer ${nurseToken}`)
+      .send({ status: "completed", closureOutcome: "returned_to_class" });
+    expect(res.status).toBe(409);
+    expect(res.body.message).toMatch(/claimed by a doctor/i);
+
+    await ClinicVisit.findByIdAndDelete(visit._id);
+  });
+
+  it("blocks a DOCTOR from changing nurse-recorded vital signs", async () => {
+    const assignedVisit = await ClinicVisit.create({
+      patientId: testPatientId,
+      complaint: "TEST assigned field permissions",
+      recordedBy: nurseId,
+      assignedDoctorId: doctorId,
+    });
+    const res = await request(app)
+      .put(`/api/visits/${assignedVisit._id}`)
       .set("Authorization", `Bearer ${doctorToken}`)
       .send({ temperature: 38.2 });
 
     expect(res.status).toBe(403);
     expect(res.body.message).toMatch(/only be recorded or updated by a nurse/i);
+    await ClinicVisit.findByIdAndDelete(assignedVisit._id);
   });
 
   it("blocks a NURSE from recording physician consultation findings", async () => {

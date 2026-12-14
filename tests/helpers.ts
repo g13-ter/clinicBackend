@@ -2,15 +2,18 @@ import request from "supertest";
 import app from "../src/app";
 import User from "../src/models/user.model";
 import bcrypt from "bcryptjs";
+import type { UserRole } from "../src/types/roles";
+import { CURRENT_TERMS_VERSION } from "../src/config/terms";
+import InAppNotification from "../src/models/inAppNotification.model";
 
 
 // Shared password for temporary test accounts.
-export const TEST_PASSWORD = "testpass123";
+export const TEST_PASSWORD = "testpass1234";
 
 
 // Create a test user directly and return a valid JWT.
 export const createTestUserAndLogin = async (
-  role: "admin" | "doctor" | "nurse" | "staff",
+  role: UserRole,
   emailPrefix: string
 ): Promise<{ token: string; userId: string; email: string }> => {
 
@@ -23,7 +26,9 @@ export const createTestUserAndLogin = async (
     name: `TEST ${role}`,
     email,
     password: hashedPassword,
-    role
+    role,
+    termsAccepted: true,
+    termsVersionAccepted: CURRENT_TERMS_VERSION,
   });
 
   const loginRes = await request(app)
@@ -33,8 +38,10 @@ export const createTestUserAndLogin = async (
       password: TEST_PASSWORD
     });
 
+  const token = loginRes.body.token as string | undefined;
+  if (!token) throw new Error(`Test login failed for ${role}`);
   return {
-    token: loginRes.body.token,
+    token,
     userId: (user._id as any).toString(),
     email
   };
@@ -45,6 +52,9 @@ export const createTestUserAndLogin = async (
 // Delete a test user during cleanup.
 export const deleteTestUser = async (userId: string) => {
 
-  await User.findByIdAndDelete(userId);
+  await Promise.all([
+    User.findByIdAndDelete(userId),
+    InAppNotification.deleteMany({ userId }),
+  ]);
 
 };

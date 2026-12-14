@@ -6,7 +6,8 @@ export type StockMovementType =
   | "dispensed"
   | "adjustment"
   | "expired"
-  | "damaged";
+  | "damaged"
+  | "lost";
 
 export interface IStockMovement extends Document {
   medicineId: mongoose.Types.ObjectId;
@@ -22,12 +23,12 @@ export interface IStockMovement extends Document {
 
 const StockMovementSchema = new Schema<IStockMovement>(
   {
-    medicineId: { type: Schema.Types.ObjectId, ref: "Medicine", required: true, index: true },
+    medicineId: { type: Schema.Types.ObjectId, ref: "Medicine", required: true },
     batchId: { type: Schema.Types.ObjectId, ref: "InventoryBatch" },
     visitId: { type: Schema.Types.ObjectId, ref: "ClinicVisit" },
     type: {
       type: String,
-      enum: ["initial_stock", "received", "dispensed", "adjustment", "expired", "damaged"],
+      enum: ["initial_stock", "received", "dispensed", "adjustment", "expired", "damaged", "lost"],
       required: true,
       index: true,
     },

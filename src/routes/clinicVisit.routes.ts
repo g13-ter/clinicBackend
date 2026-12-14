@@ -3,12 +3,15 @@ import express from "express";
 import {
   createVisit,
   getVisitsByPatient,
+  getLatestRecordedVitals,
   getVisitById,
   updateVisit,
   archiveVisit,
   getTodayVisitCount,
   getQueue,
   markReadyForDoctor,
+  requestVisitAttention,
+  updateVisitTriagePriority,
   updateVisitStatus,
   downloadReferralForm,
 } from "../controllers/clinicVisit.controller";
@@ -16,7 +19,13 @@ import {
 import { protect } from "../middleware/auth.middleware";
 import { allowRoles } from "../middleware/role.middleware";
 import { validateBody } from "../middleware/validate.middleware";
-import { createVisitSchema, updateVisitSchema, updateVisitStatusSchema } from "../validators/schemas";
+import {
+  createVisitSchema,
+  requestVisitAttentionSchema,
+  updateVisitSchema,
+  updateVisitStatusSchema,
+  updateVisitTriagePrioritySchema,
+} from "../validators/schemas";
 
 const router = express.Router();
 
@@ -30,12 +39,12 @@ router.get(
 );
 
 
-// Staff, nurse, doctor and admin - clinic-wide queue.
+// Staff, nurse, and doctor - clinic-wide queue containing clinical details.
 // Must come before "/:id" so "queue" isn't swallowed as an :id param.
 router.get(
   "/queue",
   protect,
-  allowRoles("staff", "nurse", "doctor", "admin"),
+  allowRoles("staff", "nurse", "doctor"),
   getQueue
 );
 
@@ -51,6 +60,13 @@ router.post(
 
 
 // Doctor + Nurse - view all visits for a patient
+router.get(
+  "/patient/:patientId/latest-vitals",
+  protect,
+  allowRoles("doctor", "nurse"),
+  getLatestRecordedVitals,
+);
+
 router.get(
   "/patient/:patientId",
   protect,
@@ -84,6 +100,23 @@ router.put(
   protect,
   allowRoles("nurse"),
   markReadyForDoctor
+);
+
+// Staff can raise a concern; clinical staff assign the actual triage level.
+router.put(
+  "/:id/attention",
+  protect,
+  allowRoles("staff"),
+  validateBody(requestVisitAttentionSchema),
+  requestVisitAttention,
+);
+
+router.put(
+  "/:id/triage-priority",
+  protect,
+  allowRoles("nurse", "doctor"),
+  validateBody(updateVisitTriagePrioritySchema),
+  updateVisitTriagePriority,
 );
 
 router.get(

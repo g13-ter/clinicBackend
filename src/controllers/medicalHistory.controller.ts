@@ -1,34 +1,51 @@
 import { Request, Response, NextFunction } from "express";
 import { MedicalHistoryService } from "../services/medicalHistory.service";
-import { computeStatus } from "../services/medicine.service";
-import { UserService } from "../services/user.service";
 import { getPaginationParams, buildPaginationMeta } from "../utils/pagination";
 import { logAudit } from "../utils/auditLog";
 import { getAuthenticatedUser, getAuthenticatedObjectId } from "../utils/authUser";
-import { enqueueNotification } from "../services/notificationOutbox.service";
-import logger from "../utils/logger";
+import logger, { errorMetadata } from "../utils/logger";
 import { AppError } from "../middleware/error.middleware";
 import { buildMedicalCertificateDocx } from "../utils/medicalCertificateDocx";
+import Patient from "../models/patient.model";
+import SystemSettings, { DEFAULT_CLINIC_PROFILE } from "../models/systemSettings.model";
+import { notifyActiveNurses } from "../services/inAppNotification.service";
 
 const medicalHistoryService = new MedicalHistoryService();
-const userService = new UserService();
 
 // CREATE
 export const createMedicalHistory = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const userId = getAuthenticatedUser(req).id;
-    const { patientId, visitId, diagnosis, prescription, prescribedItems, labRequest, familyHistory, allergies } = req.body;
+    const actor = getAuthenticatedUser(req);
+    const userId = actor.id;
+    const { patientId, visitId, diagnosis, prescription, remarks, fitnessForWork, prescribedItems, labRequest, familyHistory, allergies, closureOutcome } = req.body;
 
-    const { entry, stockChanges } = await medicalHistoryService.createMedicalHistory({
+    if (actor.role === "nurse") {
+      if (!Array.isArray(prescribedItems) || prescribedItems.length === 0) {
+        throw new AppError("A nurse-created medical history entry must include a medication order", 400);
+      }
+      if (diagnosis || remarks || fitnessForWork || labRequest || familyHistory || allergies) {
+        throw new AppError(
+          "Nurse medication orders cannot include physician diagnosis, laboratory, or medical-history fields",
+          403,
+        );
+      }
+    }
+
+    const { entry } = await medicalHistoryService.createMedicalHistory({
       patientId,
       visitId,
       diagnosis,
       prescription,
+      remarks,
+      fitnessForWork,
       prescribedItems,
       labRequest,
       familyHistory,
       allergies,
       recordedBy: getAuthenticatedObjectId(req),
+    }, {
+      providerRole: actor.role === "nurse" ? "nurse" : "doctor",
+      closureOutcome,
     });
 
     logAudit({
@@ -41,57 +58,43 @@ export const createMedicalHistory = async (req: Request, res: Response, next: Ne
       path: req.originalUrl,
     });
 
-    // Audit prescription deductions as inventory updates.
-    for (const change of stockChanges) {
-      logAudit({
-        action: "update",
-        resource: "Medicine",
-        resourceId: String(change.medicine._id),
-        performedBy: userId,
-        before: { quantity: change.previousQuantity },
-        after: { quantity: change.medicine.quantity },
-        method: req.method,
-        path: req.originalUrl,
-      });
+    if ((entry.prescribedItems?.length ?? 0) > 0) {
+      try {
+        const patient = await Patient.findById(patientId).select("firstName lastName").lean();
+        const studentName = patient
+          ? `${patient.firstName} ${patient.lastName}`
+          : "Student";
+        const medicationSummary = entry.prescribedItems!
+          .map((item) => {
+            const instructions = item.instructions ? ` — ${item.instructions}` : "";
+            return `${item.medicineName} × ${item.quantity} ${item.unit}${instructions}`;
+          })
+          .join("; ");
+
+        await notifyActiveNurses({
+          kind: "medication_order",
+          title: `Medication requested by ${actor.role}`,
+          message: `${studentName}: ${medicationSummary}`,
+          link: `/dashboard?view=medications&order=${entry._id}`,
+          resourceType: "MedicalHistory",
+          resourceId: String(entry._id),
+          dedupeKey: `nurse:medication-order:${entry._id}`,
+        });
+      } catch (notificationError) {
+        logger.error("nurse_medication_notification_failed", {
+          medicalHistoryId: String(entry._id),
+          ...errorMetadata(notificationError),
+        });
+      }
     }
 
-    res.status(201).json({ success: true, message: "Medical history entry created successfully", data: entry });
-
-    // Alert only for items that entered a concerning status.
-    const concerningStatuses = ["Low Stock", "Out of Stock", "Expired"];
-    const newlyConcerning = stockChanges.filter((change) => {
-      const before = { ...change.medicine.toObject(), quantity: change.previousQuantity };
-      const beforeStatus = computeStatus(before);
-      const afterStatus = computeStatus(change.medicine);
-      return concerningStatuses.includes(afterStatus) && beforeStatus !== afterStatus;
+    res.status(201).json({
+      success: true,
+      message: entry.prescribedItems?.length
+        ? "Medication order saved and the nurse was notified"
+        : "Medical history entry created successfully",
+      data: entry,
     });
-
-    if (newlyConcerning.length > 0) {
-      (async () => {
-        try {
-          const adminEmails = await userService.getAdminEmails();
-          await Promise.all(
-            newlyConcerning.flatMap((change) =>
-              adminEmails.map((to) =>
-                enqueueNotification({
-                  kind: "low_stock",
-                  recipient: to,
-                  dedupeKey: `low-stock:${change.medicine._id}:${computeStatus(change.medicine)}:${change.medicine.quantity}:${to}`,
-                  payload: {
-                    itemName: change.medicine.name,
-                    quantity: change.medicine.quantity,
-                    unit: change.medicine.unit,
-                    status: computeStatus(change.medicine),
-                  },
-                })
-              )
-            )
-          );
-        } catch (emailError) {
-          logger.error("Failed to send low stock alert email after prescription:", emailError);
-        }
-      })();
-    }
   } catch (error) {
     next(error);
   }
@@ -103,7 +106,12 @@ export const getHistoryByPatient = async (req: Request, res: Response, next: Nex
     const patientId = req.params.patientId as string;
     const pagination = getPaginationParams(req.query);
 
-    const { history, total } = await medicalHistoryService.getHistoryByPatient(patientId, pagination);
+    const actor = getAuthenticatedUser(req);
+    const { history, total } = await medicalHistoryService.getHistoryByPatient(
+      patientId,
+      pagination,
+      actor.role === "doctor" ? actor.id : undefined,
+    );
 
     res.status(200).json({
       success: true,
@@ -120,7 +128,11 @@ export const getHistoryByPatient = async (req: Request, res: Response, next: Nex
 export const getHistoryById = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const id = req.params.id as string;
-    const entry = await medicalHistoryService.getHistoryById(id);
+    const actor = getAuthenticatedUser(req);
+    const entry = await medicalHistoryService.getHistoryById(
+      id,
+      actor.role === "doctor" ? actor.id : undefined,
+    );
 
     res.status(200).json({ success: true, message: "Medical history entry retrieved successfully", data: entry });
   } catch (error) {
@@ -136,7 +148,7 @@ export const updateMedicalHistory = async (req: Request, res: Response, next: Ne
     const { before, after } = await medicalHistoryService.updateMedicalHistory(id, {
       ...req.body,
       updatedBy: getAuthenticatedObjectId(req),
-    });
+    }, userId);
 
     logAudit({
       action: "update",
@@ -161,43 +173,80 @@ export const downloadMedicalCertificate = async (
   next: NextFunction,
 ): Promise<void> => {
   try {
-    const entry = await medicalHistoryService.getHistoryById(req.params.id as string);
+    const actor = getAuthenticatedUser(req);
+    const entry = await medicalHistoryService.getHistoryById(req.params.id as string, actor.id);
     const patient = entry.patientId as unknown as {
+      patientType?: "student" | "teacher" | "staff";
       firstName?: string;
       lastName?: string;
       studentId?: string;
+      employeeId?: string;
+      age?: number;
+      gender?: string;
     };
     const physician = entry.recordedBy as unknown as {
       name?: string;
       role?: string;
+      licenseNumber?: string;
+      ptrNumber?: string;
     };
     const visit = entry.visitId as unknown as {
       visitDate?: Date;
       complaint?: string;
+      closureOutcome?: string;
     } | undefined;
 
-    if (!patient?.firstName || !patient?.lastName || !patient?.studentId) {
-      throw new AppError("The student record is incomplete and a certificate cannot be generated", 409);
+    const isStudent = !patient?.patientType || patient.patientType === "student";
+    const patientIdentifier = isStudent ? patient?.studentId : patient?.employeeId || patient?.studentId;
+    const patientIdentifierLabel = isStudent
+      ? "Student ID"
+      : patient?.employeeId ? "Employee ID" : "Patient ID";
+    if (!patient?.firstName || !patient?.lastName || !patientIdentifier) {
+      throw new AppError("The patient record is incomplete and a certificate cannot be generated", 409);
     }
     if (!physician?.name || physician.role !== "doctor") {
       throw new AppError("A certificate requires a saved physician consultation", 409);
     }
+    const studentDisposition = isStudent && ["returned_to_class", "sent_home", "guardian_pickup"].includes(visit?.closureOutcome ?? "")
+      ? visit?.closureOutcome as "returned_to_class" | "sent_home" | "guardian_pickup"
+      : undefined;
+    if (isStudent && !studentDisposition) {
+      throw new AppError("Choose the student's disposition in the consultation before generating the certificate", 409);
+    }
+    if (!isStudent && !entry.fitnessForWork) {
+      throw new AppError("Choose Fit to Work or Not Fit to Work in the consultation before generating the certificate", 409);
+    }
 
-    const medications = (entry.prescribedItems ?? []).map((item) => {
-      const instruction = item.instructions ? ` — ${item.instructions}` : "";
-      return `${item.medicineName}, ${item.quantity} ${item.unit}${instruction}`;
-    });
+    const clinicSettings = await SystemSettings.findOne({ key: "clinic" })
+      .select("clinicName buildingLocation floorRoom phoneNumber -_id")
+      .lean();
+    const clinicPhoneNumber = clinicSettings?.phoneNumber?.trim() || DEFAULT_CLINIC_PROFILE.phoneNumber;
+    const clinicName = clinicSettings?.clinicName?.trim() || DEFAULT_CLINIC_PROFILE.clinicName;
+    const clinicLocation = [
+      clinicSettings?.buildingLocation || DEFAULT_CLINIC_PROFILE.buildingLocation,
+      clinicSettings?.floorRoom || DEFAULT_CLINIC_PROFILE.floorRoom,
+    ].filter(Boolean).join(", ");
+
     const buffer = await buildMedicalCertificateDocx({
       certificateId: String(entry._id),
-      studentName: `${patient.firstName} ${patient.lastName}`,
-      studentId: patient.studentId,
+      clinicName,
+      clinicLocation,
+      clinicPhoneNumber,
+      patientName: `${patient.firstName} ${patient.lastName}`,
+      ...(patient.age != null ? { patientAge: patient.age } : {}),
+      ...(patient.gender ? { patientGender: patient.gender } : {}),
+      patientType: isStudent ? "student" : "employee",
+      patientIdentifierLabel,
+      patientIdentifier,
       consultationDate: visit?.visitDate ?? entry.dateRecorded,
       complaint: visit?.complaint ?? "Not recorded",
       diagnosis: entry.diagnosis || "Not recorded",
-      ...(entry.prescription ? { treatmentPlan: entry.prescription } : {}),
-      ...(entry.labRequest ? { labRequest: entry.labRequest } : {}),
-      medications,
+      ...(entry.remarks ? { remarks: entry.remarks } : {}),
       physicianName: physician.name,
+      ...(physician.licenseNumber ? { physicianLicenseNumber: physician.licenseNumber } : {}),
+      ...(physician.ptrNumber ? { physicianPtrNumber: physician.ptrNumber } : {}),
+      ...(studentDisposition ? { studentDisposition } : {}),
+      ...(!isStudent && entry.fitnessForWork ? { fitnessForWork: entry.fitnessForWork } : {}),
     });
 
     void logAudit({
@@ -209,14 +258,14 @@ export const downloadMedicalCertificate = async (
       path: req.originalUrl,
     });
 
-    const safeStudentId = patient.studentId.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const safePatientId = patientIdentifier.replace(/[^a-zA-Z0-9_-]/g, "_");
     res.setHeader(
       "Content-Type",
       "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     );
     res.setHeader(
       "Content-Disposition",
-      `attachment; filename="Consultation_Certificate_${safeStudentId}_${entry._id}.docx"`,
+      `attachment; filename="Consultation_Certificate_${safePatientId}_${entry._id}.docx"`,
     );
     res.send(buffer);
   } catch (error) {

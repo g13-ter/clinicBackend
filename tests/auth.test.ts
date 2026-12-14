@@ -4,6 +4,7 @@ import dotenv from "dotenv";
 import app from "../src/app";
 import User from "../src/models/user.model";
 import bcrypt from "bcryptjs";
+import { CURRENT_TERMS_VERSION } from "../src/config/terms";
 
 dotenv.config();
 
@@ -26,7 +27,8 @@ beforeAll(async () => {
     name: "TEST Auth User",
     email: TEST_EMAIL,
     password: hashedPassword,
-    role: "staff"
+    role: "staff",
+    termsAccepted: false,
   });
 
 });
@@ -44,6 +46,34 @@ afterAll(async () => {
 
 describe("Auth - Login", () => {
 
+  it("blocks a temporary password until the user changes it", async () => {
+    const email = `TEST_temp_password_${Date.now()}@clinic.com`;
+    const temporaryPassword = "temporary1234";
+    const newPassword = "privatepass1234";
+    const user = await User.create({
+      name: "TEST Temporary Password",
+      email,
+      password: await bcrypt.hash(temporaryPassword, 10),
+      role: "staff",
+      termsAccepted: true,
+      termsVersionAccepted: CURRENT_TERMS_VERSION,
+      mustChangePassword: true,
+    });
+    const agent = request.agent(app);
+    try {
+      const login = await agent.post("/api/auth/login").send({ email, password: temporaryPassword });
+      expect(login.body.data.user.mustChangePassword).toBe(true);
+      const blocked = await agent.get("/api/dashboard/stats");
+      expect(blocked.status).toBe(403);
+      expect(blocked.body.code).toBe("PASSWORD_CHANGE_REQUIRED");
+      const changed = await agent.put("/api/users/me").send({ currentPassword: temporaryPassword, newPassword });
+      expect(changed.status).toBe(200);
+      expect((await User.findById(user._id))?.mustChangePassword).toBe(false);
+    } finally {
+      await User.findByIdAndDelete(user._id);
+    }
+  });
+
   it("logs in successfully with correct email and password", async () => {
 
     const res = await request(app)
@@ -58,6 +88,7 @@ describe("Auth - Login", () => {
     expect(res.headers["set-cookie"]?.[0]).toContain("clinic_session=");
     expect(res.headers["set-cookie"]?.[0]).toContain("HttpOnly");
     expect(res.body.data.user.role).toBe("staff");
+    expect(res.body.data.requiresTermsAcceptance).toBe(true);
 
   });
 
@@ -71,12 +102,34 @@ describe("Auth - Login", () => {
     const active = await agent.get("/api/auth/session");
     expect(active.status).toBe(200);
     expect(active.body.data.user.role).toBe("staff");
+    expect(active.body.data.termsAccepted).toBe(false);
+
+    const blocked = await agent.get("/api/dashboard/stats");
+    expect(blocked.status).toBe(403);
+    expect(blocked.body.code).toBe("TERMS_ACCEPTANCE_REQUIRED");
+
+    const accepted = await agent.post("/api/auth/terms/accept");
+    expect(accepted.status).toBe(200);
+    expect(accepted.body.data.termsAccepted).toBe(true);
+
+    const savedUser = await User.findOne({ email: TEST_EMAIL });
+    expect(savedUser?.termsAccepted).toBe(true);
+    expect(savedUser?.termsAcceptedAt).toBeInstanceOf(Date);
+
+    const allowed = await agent.get("/api/dashboard/stats");
+    expect(allowed.status).toBe(200);
 
     const logout = await agent.post("/api/auth/logout");
     expect(logout.status).toBe(200);
 
     const ended = await agent.get("/api/auth/session");
     expect(ended.status).toBe(401);
+
+    const nextLogin = await agent
+      .post("/api/auth/login")
+      .send({ email: TEST_EMAIL, password: TEST_PASSWORD });
+    expect(nextLogin.status).toBe(200);
+    expect(nextLogin.body.data.requiresTermsAcceptance).toBe(false);
   });
 
 

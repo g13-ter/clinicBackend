@@ -2,9 +2,10 @@ import PurchaseRequest, { IPurchaseRequest, PurchaseRequestStatus } from "../mod
 import Medicine from "../models/medicine.model";
 import { AppError } from "../middleware/error.middleware";
 import { PaginationParams } from "../utils/pagination";
-import { Types } from "mongoose";
+import { Types, type ClientSession } from "mongoose";
 import InventoryBatch from "../models/inventoryBatch.model";
 import StockMovement from "../models/stockMovement.model";
+import { assertInventoryPeriodOpen } from "./monthlyInventory.service";
 import { withMongoTransaction } from "../utils/transaction";
 
 interface CreatePurchaseRequestInput {
@@ -12,6 +13,7 @@ interface CreatePurchaseRequestInput {
   itemName?: string;
   unit?: string;
   category?: string;
+  inventorySection?: string;
   quantityRequested: number;
   reason: string;
   requestedBy: Types.ObjectId;
@@ -39,6 +41,7 @@ export class PurchaseRequestService {
         itemName: medicine.name,
         unit: medicine.unit,
         ...(medicine.category ? { category: medicine.category } : {}),
+        ...(medicine.inventorySection ? { inventorySection: medicine.inventorySection } : {}),
         quantityRequested: data.quantityRequested,
         reason: data.reason,
         requestedBy: data.requestedBy,
@@ -46,7 +49,7 @@ export class PurchaseRequestService {
     }
 
     if (!data.itemName?.trim() || !data.unit?.trim()) {
-      throw new AppError("Medicine name and unit are required for a new item", 400);
+      throw new AppError("Item name and unit are required for a new item", 400);
     }
 
     return await PurchaseRequest.create({
@@ -54,6 +57,7 @@ export class PurchaseRequestService {
       itemName: data.itemName.trim(),
       unit: data.unit.trim(),
       ...(data.category?.trim() ? { category: data.category.trim() } : {}),
+      ...(data.inventorySection?.trim() ? { inventorySection: data.inventorySection.trim() } : {}),
       quantityRequested: data.quantityRequested,
       reason: data.reason,
       requestedBy: data.requestedBy,
@@ -98,15 +102,16 @@ export class PurchaseRequestService {
   async reviewRequest(
     id: string,
     data: ReviewPurchaseRequestInput,
+    session?: ClientSession,
   ): Promise<{ before: IPurchaseRequest; after: IPurchaseRequest }> {
-    const before = await PurchaseRequest.findById(id);
+    const before = await PurchaseRequest.findById(id).session(session ?? null);
 
     if (!before) {
       throw new AppError("Purchase request not found", 404);
     }
 
     if (before.status !== "pending") {
-      throw new AppError(`This request has already been ${before.status}`, 400);
+      throw new AppError(`This request has already been ${before.status}`, 409);
     }
 
     const updatePayload: Partial<IPurchaseRequest> = {
@@ -116,13 +121,14 @@ export class PurchaseRequestService {
     };
     if (data.reviewNotes !== undefined) updatePayload.reviewNotes = data.reviewNotes;
 
-    const after = await PurchaseRequest.findByIdAndUpdate(id, updatePayload, {
+    const after = await PurchaseRequest.findOneAndUpdate({ _id: id, status: "pending" }, updatePayload, {
       returnDocument: "after",
       runValidators: true,
+      ...(session ? { session } : {}),
     });
 
     if (!after) {
-      throw new AppError("Purchase request not found", 404);
+      throw new AppError("Purchase request status changed. Refresh and try again.", 409);
     }
 
     return { before, after };
@@ -131,8 +137,9 @@ export class PurchaseRequestService {
   async markOrdered(
     id: string,
     data: { supplier?: string; estimatedCost?: number; reviewedBy: Types.ObjectId },
+    session?: ClientSession,
   ): Promise<{ before: IPurchaseRequest; after: IPurchaseRequest }> {
-    const before = await PurchaseRequest.findById(id);
+    const before = await PurchaseRequest.findById(id).session(session ?? null);
     if (!before) throw new AppError("Purchase request not found", 404);
     if (before.status !== "approved") {
       throw new AppError("Only an approved request can be marked ordered", 409);
@@ -146,7 +153,7 @@ export class PurchaseRequestService {
         ...(data.supplier ? { supplier: data.supplier } : {}),
         ...(data.estimatedCost !== undefined ? { estimatedCost: data.estimatedCost } : {}),
       },
-      { returnDocument: "after", runValidators: true },
+      { returnDocument: "after", runValidators: true, ...(session ? { session } : {}) },
     );
     if (!after) throw new AppError("Purchase request status changed. Refresh and try again.", 409);
     return { before, after };
@@ -155,8 +162,9 @@ export class PurchaseRequestService {
   async cancelRequest(
     id: string,
     data: { reviewNotes?: string; reviewedBy: Types.ObjectId },
+    session?: ClientSession,
   ): Promise<{ before: IPurchaseRequest; after: IPurchaseRequest }> {
-    const before = await PurchaseRequest.findById(id);
+    const before = await PurchaseRequest.findById(id).session(session ?? null);
     if (!before) throw new AppError("Purchase request not found", 404);
     if (!["pending", "approved", "ordered"].includes(before.status)) {
       throw new AppError(`A ${before.status} request cannot be cancelled`, 409);
@@ -170,7 +178,7 @@ export class PurchaseRequestService {
         reviewedAt: new Date(),
         ...(data.reviewNotes ? { reviewNotes: data.reviewNotes } : {}),
       },
-      { returnDocument: "after", runValidators: true },
+      { returnDocument: "after", runValidators: true, ...(session ? { session } : {}) },
     );
     if (!after) {
       throw new AppError("Purchase request status changed. Refresh and try again.", 409);
@@ -188,6 +196,7 @@ export class PurchaseRequestService {
       receivedBy: Types.ObjectId;
     },
   ): Promise<{ before: IPurchaseRequest; after: IPurchaseRequest; medicineId: string }> {
+    await assertInventoryPeriodOpen(new Date());
     return withMongoTransaction(async (session) => {
       const requestQuery = PurchaseRequest.findById(id);
       if (session) requestQuery.session(session);
@@ -207,6 +216,7 @@ export class PurchaseRequestService {
           unit: before.unit || "units",
           lowStockThreshold: 10,
           ...(before.category ? { category: before.category } : {}),
+          ...(before.inventorySection ? { inventorySection: before.inventorySection } : {}),
           ...(data.supplier || before.supplier ? { supplier: data.supplier || before.supplier } : {}),
           lastUpdatedBy: data.receivedBy,
         }], session ? { session } : {});

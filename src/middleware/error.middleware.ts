@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from "express";
-import logger from "../utils/logger";
+import logger, { errorMetadata } from "../utils/logger";
 import { randomUUID } from "node:crypto";
 
 
@@ -25,23 +25,39 @@ export const errorHandler = (
 ): void => {
   const errorDetails =
     typeof err === "object" && err !== null
-      ? err as { statusCode?: unknown; message?: unknown }
+      ? err as {
+          statusCode?: unknown;
+          message?: unknown;
+          code?: unknown;
+          keyPattern?: Record<string, unknown>;
+          keyValue?: Record<string, unknown>;
+        }
       : {};
-  const statusCode =
-    typeof errorDetails.statusCode === "number" ? errorDetails.statusCode : 500;
-  const message =
-    typeof errorDetails.message === "string"
+  const duplicateKey = errorDetails.code === 11000;
+  const duplicateEmail = duplicateKey && Boolean(
+    errorDetails.keyPattern?.email || errorDetails.keyValue?.email,
+  );
+  const statusCode = duplicateKey
+    ? 409
+    : typeof errorDetails.statusCode === "number" ? errorDetails.statusCode : 500;
+  const message = duplicateKey
+    ? duplicateEmail ? "Email already in use" : "Duplicate value already exists"
+    : typeof errorDetails.message === "string"
       ? errorDetails.message
       : "Something went wrong on the server";
-  const errorId = randomUUID();
+  const errorId = req.requestId || randomUUID();
 
   if (statusCode >= 500) {
-  const release = process.env.RELEASE_SHA || "development";
-  const detail = err instanceof Error ? (err.stack || err.message) : String(err);
-  logger.error(
-    `[${errorId}] (release ${release}) ${req.method} ${req.originalUrl} -> ${detail}`
-  );
-}
+    logger.error("request_failed", {
+      errorId,
+      requestId: req.requestId,
+      method: req.method,
+      path: req.path,
+      statusCode,
+      ...(req.user ? { userId: req.user.id, role: req.user.role } : {}),
+      ...errorMetadata(err),
+    });
+  }
 
   res.status(statusCode).json({
     message: statusCode >= 500 ? "Something went wrong on the server" : message,

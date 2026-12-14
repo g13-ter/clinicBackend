@@ -5,6 +5,7 @@ import app from "../src/app";
 import Medicine from "../src/models/medicine.model";
 import PurchaseRequest from "../src/models/purchaseRequest.model";
 import StockMovement from "../src/models/stockMovement.model";
+import InventoryBatch from "../src/models/inventoryBatch.model";
 import { createTestUserAndLogin, deleteTestUser } from "./helpers";
 
 dotenv.config();
@@ -46,6 +47,7 @@ afterAll(async () => {
   await deleteTestUser(staffId);
 
   if (createdMedicineId) {
+    await InventoryBatch.deleteMany({ medicineId: createdMedicineId });
     await StockMovement.deleteMany({ medicineId: createdMedicineId });
     await Medicine.findByIdAndDelete(createdMedicineId);
   }
@@ -67,12 +69,17 @@ describe("Medicine Inventory - Create (nurse only)", () => {
       .set("Authorization", `Bearer ${nurseToken}`)
       .send({
         name: `TEST Paracetamol ${Date.now()}`,
+        inventorySection: "Tablet Form",
         quantity: 5,
         unit: "tablets",
-        lowStockThreshold: 10
+        lowStockThreshold: 10,
+        batchNumber: "TEST-INITIAL-BATCH",
+        dateReceived: new Date().toISOString(),
+        expiryDate: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
       });
 
     expect(res.status).toBe(201);
+    expect(res.body.data.inventorySection).toBe("Tablet Form");
 
     createdMedicineId = res.body.data._id;
     const initialMovement = await StockMovement.findOne({
@@ -80,6 +87,9 @@ describe("Medicine Inventory - Create (nurse only)", () => {
       type: "initial_stock",
     });
     expect(initialMovement?.quantityChange).toBe(5);
+    const initialBatch = await InventoryBatch.findOne({ medicineId: createdMedicineId });
+    expect(initialBatch?.batchNumber).toBe("TEST-INITIAL-BATCH");
+    expect(String(initialMovement?.batchId)).toBe(String(initialBatch?._id));
 
   });
 
@@ -120,10 +130,10 @@ describe("Medicine Inventory - Create (nurse only)", () => {
 
 describe("Medicine Inventory - Low stock detection", () => {
 
-  it("flags the medicine as low stock in the full list", async () => {
+  it("gives doctors only the read-only prescription medicine view", async () => {
 
     const res = await request(app)
-      .get("/api/medicines")
+      .get("/api/medicines/prescription-search")
       .set("Authorization", `Bearer ${doctorToken}`);
 
     expect(res.status).toBe(200);
@@ -134,6 +144,13 @@ describe("Medicine Inventory - Low stock detection", () => {
 
     expect(found).toBeDefined();
     expect(found.isLowStock).toBe(true);
+    expect(found.supplier).toBeUndefined();
+    expect(found.expiryDate).toBeUndefined();
+
+    const inventoryResponse = await request(app)
+      .get("/api/medicines")
+      .set("Authorization", `Bearer ${doctorToken}`);
+    expect(inventoryResponse.status).toBe(403);
 
   });
 
@@ -158,14 +175,18 @@ describe("Medicine Inventory - Low stock detection", () => {
   it("clears the low-stock flag once restocked above the threshold", async () => {
 
     const updateRes = await request(app)
-      .put(`/api/medicines/${createdMedicineId}`)
+      .post(`/api/medicines/${createdMedicineId}/batches`)
       .set("Authorization", `Bearer ${nurseToken}`)
-      .send({ quantity: 100 });
+      .send({
+        batchNumber: `TEST-RESTOCK-${Date.now()}`,
+        quantityReceived: 95,
+        expiryDate: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
+      });
 
-    expect(updateRes.status).toBe(200);
+    expect(updateRes.status).toBe(201);
     const adjustment = await StockMovement.findOne({
       medicineId: createdMedicineId,
-      type: "adjustment",
+      type: "received",
     }).sort({ occurredAt: -1 });
     expect(adjustment?.quantityChange).toBe(95);
     expect(adjustment?.balanceAfter).toBe(100);
@@ -289,6 +310,7 @@ describe("Medicine Purchasing - New items", () => {
         itemName: "TEST Cetirizine",
         unit: "tablets",
         category: "Antihistamine",
+        inventorySection: "Tablet Form",
         quantityRequested: 100,
         reason: "Needed for allergy cases",
       });
@@ -296,6 +318,7 @@ describe("Medicine Purchasing - New items", () => {
     expect(response.status).toBe(201);
     expect(response.body.data.requestType).toBe("new_item");
     expect(response.body.data.itemName).toBe("TEST Cetirizine");
+    expect(response.body.data.inventorySection).toBe("Tablet Form");
     expect(response.body.data.medicineId).toBeUndefined();
     createdPurchaseRequestId = response.body.data._id;
   });

@@ -6,6 +6,7 @@ import { PERMISSIONS } from "../src/config/permissions";
 import { createTestUserAndLogin, deleteTestUser } from "./helpers";
 import Appointment from "../src/models/appointment.model";
 import Patient from "../src/models/patient.model";
+import ClinicVisit from "../src/models/clinicVisit.model";
 
 dotenv.config();
 
@@ -42,7 +43,7 @@ beforeAll(async () => {
     studentId: `TEST-RBAC-${Date.now()}`,
     firstName: "RBAC",
     lastName: "Student",
-    age: 19,
+    age: 12,
     gender: "Female",
     course: "BSIT",
     yearLevel: 2,
@@ -117,6 +118,22 @@ describe("RBAC matrix — appointments", () => {
     expect(res.body.data.doctorId).toBe(doctorId);
     await Appointment.findByIdAndDelete(res.body.data._id);
   });
+
+  it("blocks admin from appointment reasons and patient identities", async () => {
+    const res = await request(app)
+      .get("/api/appointments")
+      .set("Authorization", `Bearer ${adminToken}`);
+    expect(res.status).toBe(403);
+  });
+});
+
+describe("RBAC matrix — confidential clinic queue", () => {
+  it("blocks admin from the identifiable clinical queue", async () => {
+    const res = await request(app)
+      .get("/api/visits/queue")
+      .set("Authorization", `Bearer ${adminToken}`);
+    expect(res.status).toBe(403);
+  });
 });
 
 describe("RBAC matrix — admin-only routes", () => {
@@ -136,6 +153,75 @@ describe("RBAC matrix — admin-only routes", () => {
 });
 
 describe("RBAC — invalid token payload", () => {
+  it("allows analytics only for doctors and nurses", async () => {
+    for (const token of [doctorToken, nurseToken]) {
+      const response = await request(app)
+        .get("/api/dashboard/analytics?patientType=teacher")
+        .set("Authorization", `Bearer ${token}`);
+      expect(response.status).toBe(200);
+      expect(response.headers["cache-control"]).toBe("no-store");
+      expect(response.body.data.analyticsPatientType).toBe("teacher");
+      expect(response.body.data.analyticsVisitBreakdown).toEqual({
+        student: 0,
+        teacher: expect.any(Number),
+        staff: 0,
+      });
+      expect(response.body.data.bmiRecordedCount).toEqual(expect.any(Number));
+      expect(response.body.data.bmiBreakdown).toEqual({
+        underweight: expect.any(Number),
+        normalWeight: expect.any(Number),
+        overweight: expect.any(Number),
+        obese: expect.any(Number),
+      });
+    }
+    for (const token of [adminToken, staffToken]) {
+      const response = await request(app)
+        .get("/api/dashboard/analytics")
+        .set("Authorization", `Bearer ${token}`);
+      expect(response.status).toBe(403);
+    }
+  });
+
+  it("rejects an unsupported analytics patient type", async () => {
+    const response = await request(app)
+      .get("/api/dashboard/analytics?patientType=administrator")
+      .set("Authorization", `Bearer ${nurseToken}`);
+    expect(response.status).toBe(400);
+  });
+
+  it("stores pediatric BMI without applying adult analytics categories", async () => {
+    const before = await request(app)
+      .get("/api/dashboard/analytics?patientType=student")
+      .set("Authorization", `Bearer ${nurseToken}`);
+    expect(before.status).toBe(200);
+
+    const visit = await request(app)
+      .post("/api/visits")
+      .set("Authorization", `Bearer ${nurseToken}`)
+      .send({
+        patientId,
+        complaint: "BMI screening",
+        heightCm: 100,
+        weightKg: 40,
+        nursingAssessment: "Routine nursing assessment",
+      });
+
+    expect(visit.status).toBe(201);
+    expect(visit.body.data.bmi).toBe(40);
+
+    try {
+      const after = await request(app)
+        .get("/api/dashboard/analytics?patientType=student")
+        .set("Authorization", `Bearer ${nurseToken}`);
+
+      expect(after.status).toBe(200);
+      expect(after.body.data.bmiRecordedCount).toBe(before.body.data.bmiRecordedCount);
+      expect(after.body.data.bmiBreakdown).toEqual(before.body.data.bmiBreakdown);
+    } finally {
+      await ClinicVisit.findByIdAndDelete(visit.body.data._id);
+    }
+  });
+
   it("rejects a token whose role claim is not in the allowed enum", async () => {
     // Invalid tokens must fail before role checks.
     const res = await request(app)

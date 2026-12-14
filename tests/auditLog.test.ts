@@ -5,7 +5,7 @@ import app from "../src/app";
 import Patient from "../src/models/patient.model";
 import User from "../src/models/user.model";
 import AuditLog from "../src/models/auditLog.model";
-import { createTestUserAndLogin, deleteTestUser } from "./helpers";
+import { createTestUserAndLogin, deleteTestUser, TEST_PASSWORD } from "./helpers";
 
 dotenv.config();
 
@@ -143,7 +143,7 @@ describe("Audit Logs - real actions get recorded", () => {
     expect(entry.action).toBe("create");
     expect(entry.resource).toBe("Patient");
     expect(entry.resourceId).toBe(createdPatientId);
-    expect(entry.changes.after.firstName).toBe("Audit");
+    expect(entry.changes.after.changedFields).toContain("firstName");
     // performedBy gets populated with name/role - confirm it's the nurse who created it
     expect(entry.performedBy._id).toBe(nurseId);
 
@@ -185,8 +185,8 @@ describe("Audit Logs - real actions get recorded", () => {
     );
 
     expect(entry).toBeDefined();
-    expect(entry.changes.before.firstName).toBe("Audit");
-    expect(entry.changes.after.firstName).toBe("AuditUpdated");
+    expect(entry.changes.before.changedFields).toContain("firstName");
+    expect(entry.changes.after.changedFields).toContain("firstName");
 
   });
 
@@ -205,8 +205,8 @@ describe("Audit Logs - real actions get recorded", () => {
     );
 
     expect(entry).toBeDefined();
-    expect(entry.changes.before.isActive).toBe(true);
-    expect(entry.changes.after.isActive).toBe(false);
+    expect(entry.changes.before.changedFields).toContain("isActive");
+    expect(entry.changes.after.changedFields).toContain("isActive");
 
   });
 
@@ -214,6 +214,17 @@ describe("Audit Logs - real actions get recorded", () => {
 
 
 describe("Audit Logs - filtering and pagination", () => {
+
+  it("filters by actor or target search and date range", async () => {
+    const date = new Date().toISOString().slice(0, 10);
+    const res = await request(app)
+      .get(`/api/audit-logs?search=Patient&startDate=${date}&endDate=${date}`)
+      .set("Authorization", `Bearer ${adminToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.length).toBeGreaterThan(0);
+    expect(res.body.data.every((log: { resource: string }) => log.resource.includes("Patient"))).toBe(true);
+  });
 
   it("filters correctly by performedBy", async () => {
 
@@ -259,7 +270,8 @@ describe("Audit Logs - sensitive data is never exposed", () => {
         name: "TEST Audit Staff",
         email: `TEST_audit_staff_${Date.now()}@clinic.com`,
         password: "somepassword123",
-        role: "staff"
+        role: "staff",
+        actorPassword: TEST_PASSWORD,
       });
 
     expect(createRes.status).toBe(201);

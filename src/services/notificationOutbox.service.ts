@@ -1,11 +1,13 @@
 import NotificationOutbox, { type NotificationKind } from "../models/notificationOutbox.model";
 import { mailer } from "./mailer.service";
-import logger from "../utils/logger";
+import logger, { errorMetadata } from "../utils/logger";
 import Appointment from "../models/appointment.model";
 import type { ClientSession } from "mongoose";
+import type { EmailDeliveryResult } from "./mailer.service";
 
 const CLAIM_TTL_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 5;
+const TERMINAL_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 export async function enqueueNotification(input: {
   kind: NotificationKind;
@@ -29,7 +31,7 @@ const stringValue = (payload: Record<string, unknown>, key: string): string =>
 const numberValue = (payload: Record<string, unknown>, key: string): number =>
   typeof payload[key] === "number" ? payload[key] : 0;
 
-async function deliver(kind: NotificationKind, recipient: string, payload: Record<string, unknown>): Promise<boolean> {
+async function deliver(kind: NotificationKind, recipient: string, payload: Record<string, unknown>): Promise<EmailDeliveryResult> {
   if (kind === "appointment_confirmation") {
     return mailer.sendAppointmentConfirmation({
       to: recipient,
@@ -155,6 +157,7 @@ export async function processNotificationOutbox(limit = 100): Promise<{ processe
             $set: {
               status: "discarded",
               lastError: "Superseded by a newer appointment status or schedule",
+              expiresAt: new Date(Date.now() + TERMINAL_RETENTION_MS),
             },
             $unset: { claimedAt: 1 },
           },
@@ -162,11 +165,22 @@ export async function processNotificationOutbox(limit = 100): Promise<{ processe
         continue;
       }
 
-      const sent = await deliver(item.kind, item.recipient, item.payload);
-      if (!sent) throw new Error("Email provider did not accept the message");
+      const delivery = await deliver(item.kind, item.recipient, item.payload);
+      if (!delivery.accepted) throw new Error("Email provider did not accept the message");
       await NotificationOutbox.updateOne(
         { _id: item._id, claimedAt: now },
-        { $set: { status: "sent", sentAt: new Date() }, $unset: { claimedAt: 1, lastError: 1 } },
+        {
+          $set: {
+            status: "sent",
+            sentAt: new Date(),
+            deliveryStatus: "accepted",
+            deliveryRank: 0,
+            deliveryUpdatedAt: new Date(),
+            expiresAt: new Date(Date.now() + TERMINAL_RETENTION_MS),
+            ...(delivery.providerMessageId ? { providerMessageId: delivery.providerMessageId } : {}),
+          },
+          $unset: { claimedAt: 1, lastError: 1 },
+        },
       );
       result.sent += 1;
     } catch (error: unknown) {
@@ -179,12 +193,16 @@ export async function processNotificationOutbox(limit = 100): Promise<{ processe
             status: exhausted ? "failed" : "pending",
             availableAt: new Date(Date.now() + retryMinutes * 60_000),
             lastError: error instanceof Error ? error.message : "Unknown delivery error",
+            ...(exhausted ? { expiresAt: new Date(Date.now() + TERMINAL_RETENTION_MS) } : {}),
           },
-          $unset: { claimedAt: 1 },
+          $unset: { claimedAt: 1, ...(exhausted ? {} : { expiresAt: 1 }) },
         },
       );
       result.failed += 1;
-      logger.error(`Notification delivery failed for ${item._id}:`, error);
+      logger.error("notification_delivery_failed", {
+        notificationId: String(item._id),
+        ...errorMetadata(error),
+      });
     }
   }
   return result;

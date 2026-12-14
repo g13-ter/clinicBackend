@@ -6,14 +6,17 @@ import {
   getUserById,
   getDoctors,
   getCurrentUserProfile,
+  updateCurrentUserProfile,
   updateUser,
   deleteUser,
+  getRolePermissions,
 } from "../controllers/user.controller";
 
 import { protect } from "../middleware/auth.middleware";
 import { allowRoles } from "../middleware/role.middleware";
 import { validateBody } from "../middleware/validate.middleware";
-import { registerSchema, updateUserSchema } from "../validators/schemas";
+import { privilegedActionSchema, registerSchema, updateOwnProfileSchema, updateUserSchema } from "../validators/schemas";
+import { privilegedActionLimiter } from "../middleware/rateLimit.middleware";
 
 const router = express.Router();
 
@@ -26,10 +29,24 @@ router.get(
   getDoctors
 );
 
+router.put(
+  "/me",
+  protect,
+  validateBody(updateOwnProfileSchema),
+  updateCurrentUserProfile,
+);
+
 router.get(
   "/me",
   protect,
   getCurrentUserProfile
+);
+
+router.get(
+  "/role-permissions",
+  protect,
+  allowRoles("superadmin"),
+  getRolePermissions,
 );
 
 
@@ -38,7 +55,7 @@ router.get(
 router.get(
   "/",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "superadmin"),
   getUsers
 );
 
@@ -48,7 +65,7 @@ router.get(
 router.get(
   "/:id",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "superadmin"),
   getUserById
 );
 
@@ -58,7 +75,8 @@ router.get(
 router.post(
   "/",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "superadmin"),
+  privilegedActionLimiter,
   validateBody(registerSchema),
   createUser
 );
@@ -69,7 +87,8 @@ router.post(
 router.put(
   "/:id",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "superadmin"),
+  privilegedActionLimiter,
   validateBody(updateUserSchema),
   updateUser
 );
@@ -80,7 +99,9 @@ router.put(
 router.delete(
   "/:id",
   protect,
-  allowRoles("admin"),
+  allowRoles("admin", "superadmin"),
+  privilegedActionLimiter,
+  validateBody(privilegedActionSchema),
   deleteUser
 );
 
